@@ -1,20 +1,21 @@
+import aws_cdk as cdk
 from aws_cdk import (
-    Stack, Duration, CfnOutput, RemovalPolicy,
+    Duration,
     aws_ec2 as ec2,
     aws_ecs as ecs,
     aws_ecs_patterns as ecs_patterns,
     aws_rds as rds,
-    aws_apigateway as apigw,
+    aws_apigateway as apigateway,
     aws_s3 as s3,
     aws_cloudfront as cloudfront,
     aws_cloudfront_origins as origins,
     aws_iam as iam,
-    aws_logs as logs
+    aws_logs as logs,
 )
 from constructs import Construct
 import os
 
-class TodoAppStack(Stack):
+class TodoAppStack(cdk.Stack):
     def __init__(self, scope: Construct, construct_id: str, **kwargs) -> None:
         super().__init__(scope, construct_id, **kwargs)
 
@@ -36,7 +37,7 @@ class TodoAppStack(Stack):
             ]
         )
 
-        # PostgreSQL の作成 - 標準のPostgreSQLに戻す
+        # PostgreSQL の作成 (Serverlessモードではなく通常のRDSインスタンスに変更)
         db_security_group = ec2.SecurityGroup(
             self, "DBSecurityGroup",
             vpc=vpc,
@@ -44,41 +45,20 @@ class TodoAppStack(Stack):
             description="Security group for RDS"
         )
         
-        # DB サブネットグループ
-        db_subnet_group = rds.SubnetGroup(self, "TodoDBSubnetGroup",
-            description="Subnet group for Todo database",
-            vpc=vpc,
-            removal_policy=RemovalPolicy.DESTROY,
-            vpc_subnets=ec2.SubnetSelection(subnet_type=ec2.SubnetType.PRIVATE_WITH_EGRESS)
-        )
-        
-        # DB パラメータグループ
-        db_pg = rds.ParameterGroup(self, "TodoDBParameterGroup",
-            engine=rds.DatabaseInstanceEngine.postgres(version=rds.PostgresEngineVersion.VER_14),
-            description="Parameter group for Todo database"
-        )
-        
-        # DBインスタンスのシークレット
-        db_credentials = rds.Credentials.from_generated_secret("postgres", secret_name="todo-db-credentials")
-        
-        # RDSインスタンス
-        db_instance = rds.DatabaseInstance(self, "TodoDatabase",
-            engine=rds.DatabaseInstanceEngine.postgres(version=rds.PostgresEngineVersion.VER_14),
-            credentials=db_credentials,
-            instance_type=ec2.InstanceType.of(ec2.InstanceClass.BURSTABLE3, ec2.InstanceSize.MICRO),
-            vpc=vpc,
-            vpc_subnets=ec2.SubnetSelection(subnet_type=ec2.SubnetType.PRIVATE_WITH_EGRESS),
-            security_groups=[db_security_group],
-            removal_policy=RemovalPolicy.DESTROY,  # 開発環境用
-            deletion_protection=False,
-            subnet_group=db_subnet_group,
-            parameter_group=db_pg,
-            database_name="tododb",
-            multi_az=False,
-            allocated_storage=20,
-            storage_type=rds.StorageType.GP2,
-            backup_retention=Duration.days(0),  # 開発環境用、バックアップなし
-            auto_minor_version_upgrade=False
+        # 通常のPostgreSQLデータベースクラスターに変更
+        db_cluster = rds.DatabaseCluster(self, "TodoDatabase",
+            engine=rds.DatabaseClusterEngine.aurora_postgres(
+                version=rds.AuroraPostgresEngineVersion.VER_13_4
+            ),
+            instances=1,
+            instance_props=rds.InstanceProps(
+                vpc=vpc,
+                vpc_subnets=ec2.SubnetSelection(subnet_type=ec2.SubnetType.PRIVATE_WITH_EGRESS),
+                instance_type=ec2.InstanceType.of(ec2.InstanceClass.BURSTABLE3, ec2.InstanceSize.SMALL),
+                security_groups=[db_security_group]
+            ),
+            default_database_name="tododb",
+            removal_policy=cdk.RemovalPolicy.DESTROY  # 開発環境用
         )
 
         # ECS クラスターの作成
@@ -111,13 +91,13 @@ class TodoAppStack(Stack):
                 log_retention=logs.RetentionDays.ONE_WEEK
             ),
             environment={
-                "DB_HOST": db_instance.db_instance_endpoint_address,
+                "DB_HOST": db_cluster.cluster_endpoint.hostname,
                 "DB_NAME": "tododb",
                 "DB_PORT": "5432"
             },
             secrets={
-                "DB_USERNAME": ecs.Secret.from_secrets_manager(db_instance.secret, "username"),
-                "DB_PASSWORD": ecs.Secret.from_secrets_manager(db_instance.secret, "password")
+                "DB_USERNAME": ecs.Secret.from_secrets_manager(db_cluster.secret, "username"),
+                "DB_PASSWORD": ecs.Secret.from_secrets_manager(db_cluster.secret, "password")
             }
         )
         
@@ -129,9 +109,7 @@ class TodoAppStack(Stack):
             cluster=cluster,
             task_definition=task_definition,
             public_load_balancer=True,
-            desired_count=2,
-            assign_public_ip=True,
-            listener_port=80
+            desired_count=2
         )
         
         # コンテナのヘルスチェック設定
@@ -162,7 +140,7 @@ class TodoAppStack(Stack):
 
         # S3バケットの作成（フロントエンド用）
         website_bucket = s3.Bucket(self, "TodoWebsiteBucket",
-            removal_policy=RemovalPolicy.DESTROY,  # 開発環境用
+            removal_policy=cdk.RemovalPolicy.DESTROY,  # 開発環境用
             auto_delete_objects=True,              # 開発環境用
             block_public_access=s3.BlockPublicAccess.BLOCK_ALL
         )
@@ -172,78 +150,47 @@ class TodoAppStack(Stack):
             default_behavior=cloudfront.BehaviorOptions(
                 origin=origins.S3Origin(website_bucket),
                 viewer_protocol_policy=cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
-                cache_policy=cloudfront.CachePolicy.CACHING_OPTIMIZED,
                 allowed_methods=cloudfront.AllowedMethods.ALLOW_GET_HEAD
             ),
             additional_behaviors={
                 "/api/*": cloudfront.BehaviorOptions(
                     origin=origins.LoadBalancerV2Origin(fargate_service.load_balancer),
                     viewer_protocol_policy=cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
-                    cache_policy=cloudfront.CachePolicy.CACHING_DISABLED,
-                    origin_request_policy=cloudfront.OriginRequestPolicy.ALL_VIEWER,
                     allowed_methods=cloudfront.AllowedMethods.ALLOW_ALL
                 )
             }
         )
 
-        # API Gateway の作成
-        api = apigw.RestApi(self, "TodoApi",
-            deploy_options=apigw.StageOptions(
+        # API Gateway で ECS Fargate と直接統合
+        api = apigateway.RestApi(self, "TodoApi",
+            deploy_options=apigateway.StageOptions(
                 stage_name="dev"
             )
         )
         
-        # ALBとの統合
-        alb_integration = apigw.HttpIntegration(
-            f"http://{fargate_service.load_balancer.load_balancer_dns_name}/{{proxy}}",
-            http_method="ANY",
-            options=apigw.IntegrationOptions(
-                request_parameters={
-                    "integration.request.path.proxy": "method.request.path.proxy"
-                },
-                integration_responses=[apigw.IntegrationResponse(status_code="200")]
-            )
-        )
-        
-        # プロキシリソースを追加
+        # API Gatewayインテグレーション - プロキシリソース
         proxy_resource = api.root.add_resource("{proxy+}")
-        proxy_resource.add_method("ANY", alb_integration,
-            method_responses=[
-                apigw.MethodResponse(
-                    status_code="200",
-                    response_models={
-                        "application/json": apigw.Model.EMPTY_MODEL
-                    }
-                )
-            ],
-            request_parameters={
-                "method.request.path.proxy": True
-            }
-        )
-        
-        # ルートリソースのGETメソッドも追加（ヘルスチェック用）
-        root_integration = apigw.HttpIntegration(
-            f"http://{fargate_service.load_balancer.load_balancer_dns_name}/",
-            http_method="GET",
-            options=apigw.IntegrationOptions(
-                integration_responses=[apigw.IntegrationResponse(status_code="200")]
+        proxy_resource.add_method(
+            "ANY",
+            apigateway.HttpIntegration(
+                f"http://{fargate_service.load_balancer.load_balancer_dns_name}/{{proxy}}",
+                http_method="ANY",
+                proxy=True
             )
         )
         
-        api.root.add_method("GET", root_integration,
-            method_responses=[
-                apigw.MethodResponse(
-                    status_code="200",
-                    response_models={
-                        "application/json": apigw.Model.EMPTY_MODEL
-                    }
-                )
-            ]
+        # API Gatewayインテグレーション - ルートリソース
+        api.root.add_method(
+            "GET",
+            apigateway.HttpIntegration(
+                f"http://{fargate_service.load_balancer.load_balancer_dns_name}/",
+                http_method="GET"
+            )
         )
 
         # 出力
-        CfnOutput(self, "WebsiteBucketName", value=website_bucket.bucket_name)
-        CfnOutput(self, "CloudFrontURL", value=f"https://{distribution.distribution_domain_name}")
-        CfnOutput(self, "LoadBalancerDNS", value=fargate_service.load_balancer.load_balancer_dns_name)
-        CfnOutput(self, "ApiGatewayURL", value=api.url)
-        CfnOutput(self, "DBEndpoint", value=db_instance.db_instance_endpoint_address)
+        cdk.CfnOutput(self, "WebsiteBucketName", value=website_bucket.bucket_name)
+        cdk.CfnOutput(self, "CloudFrontURL", value=f"https://{distribution.distribution_domain_name}")
+        cdk.CfnOutput(self, "LoadBalancerDNS", value=fargate_service.load_balancer.load_balancer_dns_name)
+        cdk.CfnOutput(self, "ApiGatewayURL", value=api.url)
+        cdk.CfnOutput(self, "DBEndpoint", value=db_cluster.cluster_endpoint.hostname)
