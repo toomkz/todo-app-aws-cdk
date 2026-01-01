@@ -36,7 +36,7 @@ class TodoAppStack(Stack):
             ]
         )
 
-        # PostgreSQL Serverless の作成
+        # PostgreSQL の作成 - ServerlessV2を使用
         db_security_group = ec2.SecurityGroup(
             self, "DBSecurityGroup",
             vpc=vpc,
@@ -44,21 +44,32 @@ class TodoAppStack(Stack):
             description="Security group for RDS"
         )
         
-        db_cluster = rds.ServerlessCluster(self, "TodoDatabase",
-            engine=rds.DatabaseClusterEngine.AURORA_POSTGRESQL,
-            parameter_group=rds.ParameterGroup.from_parameter_group_name(
-                self, "ParameterGroup", "default.aurora-postgresql11"
-            ),
+        # DB サブネットグループ
+        db_subnet_group = rds.SubnetGroup(self, "TodoDBSubnetGroup",
+            description="Subnet group for Todo database",
             vpc=vpc,
-            scaling=rds.ServerlessScalingOptions(
-                auto_pause=Duration.minutes(10),
-                min_capacity=rds.AuroraCapacityUnit.ACU_2,
-                max_capacity=rds.AuroraCapacityUnit.ACU_8
+            removal_policy=RemovalPolicy.DESTROY,
+            vpc_subnets=ec2.SubnetSelection(subnet_type=ec2.SubnetType.PRIVATE_WITH_EGRESS)
+        )
+        
+        # Aurora PostgreSQL ServerlessV2 クラスター
+        db_cluster = rds.DatabaseCluster(self, "TodoDatabase",
+            engine=rds.DatabaseClusterEngine.aurora_postgres(version=rds.AuroraPostgresEngineVersion.VER_14_7),
+            credentials=rds.Credentials.from_generated_secret("postgres", secret_name="todo-db-credentials"),
+            instance_props=rds.InstanceProps(
+                vpc=vpc,
+                vpc_subnets=ec2.SubnetSelection(subnet_type=ec2.SubnetType.PRIVATE_WITH_EGRESS),
+                security_groups=[db_security_group],
+                instance_type=ec2.InstanceType.of(ec2.InstanceClass.BURSTABLE3, ec2.InstanceSize.MEDIUM)
             ),
             default_database_name="tododb",
-            vpc_subnets=ec2.SubnetSelection(subnet_type=ec2.SubnetType.PRIVATE_WITH_EGRESS),
-            security_groups=[db_security_group],
-            removal_policy=RemovalPolicy.DESTROY  # 開発環境用
+            removal_policy=RemovalPolicy.DESTROY,  # 開発環境用
+            subnet_group=db_subnet_group,
+            serverless_scaling=rds.ServerlessScalingOptions(
+                auto_pause=Duration.minutes(10),  # 10分間アクティビティがなければ停止
+                min_capacity=rds.AuroraCapacityUnit.ACU_2,  # 最小キャパシティ
+                max_capacity=rds.AuroraCapacityUnit.ACU_8   # 最大キャパシティ
+            )
         )
 
         # ECS クラスターの作成
