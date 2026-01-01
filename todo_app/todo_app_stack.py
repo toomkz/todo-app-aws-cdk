@@ -52,7 +52,7 @@ class TodoAppStack(Stack):
             vpc_subnets=ec2.SubnetSelection(subnet_type=ec2.SubnetType.PRIVATE_WITH_EGRESS)
         )
         
-        # Aurora PostgreSQL ServerlessV2 クラスター
+        # Aurora PostgreSQL ServerlessV2クラスター
         db_cluster = rds.DatabaseCluster(self, "TodoDatabase",
             engine=rds.DatabaseClusterEngine.aurora_postgres(version=rds.AuroraPostgresEngineVersion.VER_14_7),
             credentials=rds.Credentials.from_generated_secret("postgres", secret_name="todo-db-credentials"),
@@ -65,11 +65,12 @@ class TodoAppStack(Stack):
             default_database_name="tododb",
             removal_policy=RemovalPolicy.DESTROY,  # 開発環境用
             subnet_group=db_subnet_group,
-            serverless_scaling=rds.ServerlessScalingOptions(
-                auto_pause=Duration.minutes(10),  # 10分間アクティビティがなければ停止
+            writer=rds.ClusterInstance.serverless_v2("Writer", scaling=rds.ServerlessScalingOptions(
                 min_capacity=rds.AuroraCapacityUnit.ACU_2,  # 最小キャパシティ
                 max_capacity=rds.AuroraCapacityUnit.ACU_8   # 最大キャパシティ
-            )
+            )),
+            # 読み取りレプリカを使わない（コスト削減のため）
+            readers=[]
         )
 
         # ECS クラスターの作成
