@@ -53,6 +53,11 @@ class TodoAppStack(Stack):
         )
         
         # Aurora PostgreSQL ServerlessV2クラスター
+        scaling = rds.ServerlessScalingOptions(
+            min_capacity=rds.AuroraCapacityUnit.ACU_2,  # 最小キャパシティ
+            max_capacity=rds.AuroraCapacityUnit.ACU_8   # 最大キャパシティ
+        )
+        
         db_cluster = rds.DatabaseCluster(self, "TodoDatabase",
             engine=rds.DatabaseClusterEngine.aurora_postgres(version=rds.AuroraPostgresEngineVersion.VER_14_7),
             credentials=rds.Credentials.from_generated_secret("postgres", secret_name="todo-db-credentials"),
@@ -65,13 +70,20 @@ class TodoAppStack(Stack):
             default_database_name="tododb",
             removal_policy=RemovalPolicy.DESTROY,  # 開発環境用
             subnet_group=db_subnet_group,
-            writer=rds.ClusterInstance.serverless_v2("Writer", scaling=rds.ServerlessScalingOptions(
-                min_capacity=rds.AuroraCapacityUnit.ACU_2,  # 最小キャパシティ
-                max_capacity=rds.AuroraCapacityUnit.ACU_8   # 最大キャパシティ
-            )),
-            # 読み取りレプリカを使わない（コスト削減のため）
-            readers=[]
+            instances=1,  # Serverless V2では1インスタンスにする
+            cluster_identifier="todo-db-cluster",  # クラスター識別子を指定
+            writer_endpoint_address="todo-writer"  # ライターエンドポイント識別子
         )
+        
+        # ServerlessV2の設定をCfnDBClusterに適用
+        cfn_db_cluster = db_cluster.node.default_child
+        cfn_db_cluster.add_property_override("ServerlessV2ScalingConfiguration", {
+            "MinCapacity": 0.5,  # 最小キャパシティ (ACU)
+            "MaxCapacity": 8.0    # 最大キャパシティ (ACU)
+        })
+        
+        # ServerlessV2エンジンモードに変更
+        cfn_db_cluster.add_property_override("EngineMode", "provisioned")
 
         # ECS クラスターの作成
         cluster = ecs.Cluster(self, "TodoAppCluster", vpc=vpc)
