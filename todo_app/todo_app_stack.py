@@ -36,7 +36,7 @@ class TodoAppStack(Stack):
             ]
         )
 
-        # PostgreSQL の作成 - ServerlessV2を使用
+        # PostgreSQL の作成 - 標準のPostgreSQLに戻す
         db_security_group = ec2.SecurityGroup(
             self, "DBSecurityGroup",
             vpc=vpc,
@@ -52,38 +52,34 @@ class TodoAppStack(Stack):
             vpc_subnets=ec2.SubnetSelection(subnet_type=ec2.SubnetType.PRIVATE_WITH_EGRESS)
         )
         
-        # Aurora PostgreSQL ServerlessV2クラスター
-        scaling = rds.ServerlessScalingOptions(
-            min_capacity=rds.AuroraCapacityUnit.ACU_2,  # 最小キャパシティ
-            max_capacity=rds.AuroraCapacityUnit.ACU_8   # 最大キャパシティ
+        # DB パラメータグループ
+        db_pg = rds.ParameterGroup(self, "TodoDBParameterGroup",
+            engine=rds.DatabaseInstanceEngine.postgres(version=rds.PostgresEngineVersion.VER_14),
+            description="Parameter group for Todo database"
         )
         
-        db_cluster = rds.DatabaseCluster(self, "TodoDatabase",
-            engine=rds.DatabaseClusterEngine.aurora_postgres(version=rds.AuroraPostgresEngineVersion.VER_14_7),
-            credentials=rds.Credentials.from_generated_secret("postgres", secret_name="todo-db-credentials"),
-            instance_props=rds.InstanceProps(
-                vpc=vpc,
-                vpc_subnets=ec2.SubnetSelection(subnet_type=ec2.SubnetType.PRIVATE_WITH_EGRESS),
-                security_groups=[db_security_group],
-                instance_type=ec2.InstanceType.of(ec2.InstanceClass.BURSTABLE3, ec2.InstanceSize.MEDIUM)
-            ),
-            default_database_name="tododb",
+        # DBインスタンスのシークレット
+        db_credentials = rds.Credentials.from_generated_secret("postgres", secret_name="todo-db-credentials")
+        
+        # RDSインスタンス
+        db_instance = rds.DatabaseInstance(self, "TodoDatabase",
+            engine=rds.DatabaseInstanceEngine.postgres(version=rds.PostgresEngineVersion.VER_14),
+            credentials=db_credentials,
+            instance_type=ec2.InstanceType.of(ec2.InstanceClass.BURSTABLE3, ec2.InstanceSize.MICRO),
+            vpc=vpc,
+            vpc_subnets=ec2.SubnetSelection(subnet_type=ec2.SubnetType.PRIVATE_WITH_EGRESS),
+            security_groups=[db_security_group],
             removal_policy=RemovalPolicy.DESTROY,  # 開発環境用
+            deletion_protection=False,
             subnet_group=db_subnet_group,
-            instances=1,  # Serverless V2では1インスタンスにする
-            cluster_identifier="todo-db-cluster",  # クラスター識別子を指定
-            writer_endpoint_address="todo-writer"  # ライターエンドポイント識別子
+            parameter_group=db_pg,
+            database_name="tododb",
+            multi_az=False,
+            allocated_storage=20,
+            storage_type=rds.StorageType.GP2,
+            backup_retention=Duration.days(0),  # 開発環境用、バックアップなし
+            auto_minor_version_upgrade=False
         )
-        
-        # ServerlessV2の設定をCfnDBClusterに適用
-        cfn_db_cluster = db_cluster.node.default_child
-        cfn_db_cluster.add_property_override("ServerlessV2ScalingConfiguration", {
-            "MinCapacity": 0.5,  # 最小キャパシティ (ACU)
-            "MaxCapacity": 8.0    # 最大キャパシティ (ACU)
-        })
-        
-        # ServerlessV2エンジンモードに変更
-        cfn_db_cluster.add_property_override("EngineMode", "provisioned")
 
         # ECS クラスターの作成
         cluster = ecs.Cluster(self, "TodoAppCluster", vpc=vpc)
@@ -115,13 +111,13 @@ class TodoAppStack(Stack):
                 log_retention=logs.RetentionDays.ONE_WEEK
             ),
             environment={
-                "DB_HOST": db_cluster.cluster_endpoint.hostname,
+                "DB_HOST": db_instance.db_instance_endpoint_address,
                 "DB_NAME": "tododb",
                 "DB_PORT": "5432"
             },
             secrets={
-                "DB_USERNAME": ecs.Secret.from_secrets_manager(db_cluster.secret, "username"),
-                "DB_PASSWORD": ecs.Secret.from_secrets_manager(db_cluster.secret, "password")
+                "DB_USERNAME": ecs.Secret.from_secrets_manager(db_instance.secret, "username"),
+                "DB_PASSWORD": ecs.Secret.from_secrets_manager(db_instance.secret, "password")
             }
         )
         
@@ -250,4 +246,4 @@ class TodoAppStack(Stack):
         CfnOutput(self, "CloudFrontURL", value=f"https://{distribution.distribution_domain_name}")
         CfnOutput(self, "LoadBalancerDNS", value=fargate_service.load_balancer.load_balancer_dns_name)
         CfnOutput(self, "ApiGatewayURL", value=api.url)
-        CfnOutput(self, "DBEndpoint", value=db_cluster.cluster_endpoint.hostname)
+        CfnOutput(self, "DBEndpoint", value=db_instance.db_instance_endpoint_address)
