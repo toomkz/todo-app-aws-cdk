@@ -4,6 +4,6 @@ from aws_cdk import App
 from todo_app.todo_app_stack import TodoAppStack
 
 app = App()
-TodoAppStack(app, "TodoAppStack", env={"region": "ap-northeast-1"})  # 東京リージョン
+TodoAppStack(app, "TodoAppStack", env={"region": "us-east-1"})  # バージニア北部リージョン
 
 app.synth()
